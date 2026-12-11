@@ -25,7 +25,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 from urllib.parse import quote, urlsplit
 
@@ -52,6 +52,10 @@ DEFAULT_VPNGATE_MIRROR = (
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json"
 )
 DEFAULT_OPTIMAL_API = ""
+# 上一轮已发布结果：新旧合并过渡，避免单轮检测抖动整份冲掉好订阅。
+DEFAULT_HISTORY_DATA_URL = "https://fkk70640-web.github.io/gate/data.json"
+HISTORY_TTL = timedelta(hours=2)
+MAX_MERGED_SUCCESS = 50
 
 # 占位符检测：命中任意一个就认为用户还没配置
 PLACEHOLDER_MARKERS = ("你的", "YOUR_", "YOUR-", "example.com", "yourdomain")
@@ -764,6 +768,140 @@ def get_combined_edge_hosts(cfg: Config, session: requests.Session) -> list[str]
 
 
 # ---------------------------------------------------------------------------
+# 历史合并（新旧过渡）
+# ---------------------------------------------------------------------------
+def _parse_utc_time(value: Any) -> datetime | None:
+    """解析 data.json 里的 UTC 时间；无法解析时返回 None。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M UTC"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def fetch_previous_results(
+    session: requests.Session,
+    timeout: float,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """拉取上一轮 data.json 中 2 小时内成功的节点；任何失败都回退为空。
+
+    历史节点保留原始 checked_at，不刷新时间，因此最多被保留 2 小时，
+    不会因为每轮合并而永久续命。
+    """
+    url = os.environ.get("HISTORY_DATA_URL", DEFAULT_HISTORY_DATA_URL).strip()
+    if not url:
+        return []
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - HISTORY_TTL
+    try:
+        response = session.get(url, timeout=timeout)
+        if response.status_code != 200:
+            log("HISTORY", f"上一轮 data.json 返回 HTTP {response.status_code}，按空历史处理")
+            return []
+        payload = response.json()
+        generated_at = _parse_utc_time(payload.get("generated_at")) if isinstance(payload, dict) else None
+        countries = payload.get("countries") if isinstance(payload, dict) else None
+        if not isinstance(countries, dict):
+            log("HISTORY", "上一轮 data.json 结构异常，按空历史处理")
+            return []
+
+        previous: list[dict[str, Any]] = []
+        for group in countries.values():
+            if not isinstance(group, dict):
+                continue
+            for node in group.get("nodes") or []:
+                if not isinstance(node, dict) or not node.get("success"):
+                    continue
+                if not node.get("host") or not node.get("port"):
+                    continue
+                checked_at = _parse_utc_time(node.get("checked_at")) or generated_at
+                if checked_at is None or checked_at < cutoff or checked_at > now + timedelta(minutes=5):
+                    continue
+                previous.append(dict(node))
+        log("HISTORY", f"上一轮 2 小时内成功节点 {len(previous)} 个")
+        return previous
+    except Exception as exc:  # noqa: BLE001 - 历史拉取失败不能影响本轮发布
+        log("HISTORY", f"拉取上一轮 data.json 失败，按空历史处理: {exc}")
+        return []
+
+
+def _node_key(node: dict[str, Any]) -> str:
+    return f"{str(node.get('host') or '').strip().lower()}:{node.get('port')}"
+
+
+def _success_sort_key(node: dict[str, Any]) -> tuple[Any, ...]:
+    latency = node.get("latency_ms")
+    return (
+        node.get("residential") != "residential",
+        latency is None,
+        latency if isinstance(latency, (int, float)) else 0,
+        _node_key(node),
+    )
+
+
+def merge_history(
+    current_results: list[dict[str, Any]],
+    previous_results: list[dict[str, Any]],
+    cap: int = MAX_MERGED_SUCCESS,
+) -> list[dict[str, Any]]:
+    """本轮成功优先，补入 2 小时内历史成功节点，去重后成功总数封顶。
+
+    本轮失败但靠历史保留的节点只计一次成功；未被选中的本轮失败仍保留
+    在结果中供统计。历史节点不更新 checked_at，到期自然淘汰。
+    """
+    cap = max(0, cap)
+    current_success = sorted(
+        (r for r in current_results if r.get("success")), key=_success_sort_key
+    )
+    previous_success = sorted(
+        (r for r in previous_results if r.get("success")), key=_success_sort_key
+    )
+
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for node in current_success:
+        key = _node_key(node)
+        if key in seen or len(selected) >= cap:
+            continue
+        seen.add(key)
+        selected.append(node)
+
+    history_added = 0
+    for node in previous_success:
+        key = _node_key(node)
+        if key in seen or len(selected) >= cap:
+            continue
+        seen.add(key)
+        kept = dict(node)
+        kept["status"] = "success"
+        kept["success"] = True
+        kept["from_history"] = True
+        selected.append(kept)
+        history_added += 1
+
+    failures = [
+        r for r in current_results
+        if not r.get("success") and _node_key(r) not in seen
+    ]
+    log(
+        "HISTORY",
+        f"合并后成功 {len(selected)} 个（本轮 {len(selected) - history_added} + 历史保留 {history_added}，上限 {cap}）",
+    )
+    return selected + failures
+
+
+# ---------------------------------------------------------------------------
 # 产物
 # ---------------------------------------------------------------------------
 def sanitize_remark(text: str) -> str:
@@ -977,6 +1115,11 @@ def main() -> None:
             f"成功率 {ratio:.1%} 低于阈值 {cfg.min_success_ratio:.1%}，"
             "本次不发布（保留上一次产物）；确认无误可调低 MIN_SUCCESS_RATIO",
         )
+
+    previous_results = fetch_previous_results(
+        session, timeout=min(cfg.http_timeout, 15)
+    )
+    results = merge_history(results, previous_results)
 
     worker_host = urlsplit(cfg.worker_base).netloc or "unknown"
     data = build_outputs(
