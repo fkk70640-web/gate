@@ -789,6 +789,23 @@ def _parse_utc_time(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _history_url() -> str:
+    """决定是否拉取上一轮名单。
+
+    - HISTORY_URL（或旧名 HISTORY_DATA_URL）显式设置时用其值，空字符串表示禁用；
+    - 未显式设置时，仅在正式刷节点的工作流（VPN Gate Node Check）里
+      用默认 github.io 地址。CI 测试同在 GitHub Actions 里运行，
+      若只看 GITHUB_ACTIONS，测试会拉到真实旧名单而失败，故再核对工作流名。
+    - 本地运行默认不拉，避免测试/调试被真实名单污染。
+    """
+    for key in ("HISTORY_URL", "HISTORY_DATA_URL"):
+        if key in os.environ:
+            return os.environ[key].strip()
+    if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_WORKFLOW") == "VPN Gate Node Check":
+        return DEFAULT_HISTORY_DATA_URL
+    return ""
+
+
 def fetch_previous_results(
     session: requests.Session,
     timeout: float,
@@ -799,7 +816,7 @@ def fetch_previous_results(
     历史节点保留原始 checked_at，不刷新时间，因此最多被保留 2 小时，
     不会因为每轮合并而永久续命。
     """
-    url = os.environ.get("HISTORY_DATA_URL", DEFAULT_HISTORY_DATA_URL).strip()
+    url = _history_url()
     if not url:
         return []
     now = now or datetime.now(timezone.utc)
