@@ -71,7 +71,21 @@ jobs:
           CHECK_TIMEOUT: ${{ github.event.inputs.timeout || '25' }}
           MAX_CHECK_NODES: ${{ github.event.inputs.max_nodes || '0' }}
           MIN_SUCCESS_RATIO: '0.15'
-        run: python vpngate.py
+        run: |
+          attempt=1
+          while true; do
+            if python vpngate.py; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ]; then
+              echo "::error::pipeline failed after 3 attempts"
+              exit 1
+            fi
+            wait=$((attempt * 10))
+            echo "attempt $attempt failed, retry in ${wait}s"
+            sleep "$wait"
+            attempt=$((attempt + 1))
+          done
 
       - name: Ensure GitHub Pages is enabled
         env:
